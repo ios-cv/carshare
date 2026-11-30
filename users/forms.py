@@ -88,6 +88,8 @@ class SignupForm(AllAuthSignupForm):
 
 
 class ResetPasswordForm(AllAuthResetPasswordForm):
+    captcha = ReCaptchaField(widget=ReCaptchaV2Checkbox)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -95,6 +97,7 @@ class ResetPasswordForm(AllAuthResetPasswordForm):
         self.helper.form_tag = False
         self.helper.layout = Layout(
             "email",
+            "captcha",
         )
 
 
