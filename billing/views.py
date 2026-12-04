@@ -12,6 +12,8 @@ from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils import timezone
 from django.db import DatabaseError
+from django.core.exceptions import ValidationError, ObjectDoesNotExist
+from carshare.settings import CONTACT_EMAIL
 
 from .forms import BusinessBillingAccountForm, InviteMemberForm, UpdatePurchaseOrderForm
 from .models import (
@@ -340,18 +342,24 @@ def accept_invitation(request, invitation):
     message = None
     try:
         invitation = BillingAccountMemberInvitation.objects.get(secret=invitation)
+    except BillingAccountMemberInvitation.MultipleObjectsReturned:
+        message = "There was a problem with the invitation, please ask whoever sent it to send a new one."
+        log.error(
+            "Multiple invitations found with the same secret. Deleting all of them."
+        )
+        BillingAccountMemberInvitation.objects.filter(secret=invitation.secret).delete()
     except DatabaseError:
         log.exception("Database error when trying to accept invitation")
-        message = "There was a problem with the database, please try again later."
-    except:
+        message = f"There was a problem with the database, please try again later. If the problem persists please contact us at <a href='mailto:{CONTACT_EMAIL}'>{CONTACT_EMAIL}</a>."
+    except (ValidationError, ObjectDoesNotExist):
         message = "Something went wrong with the invitation, please ask whoever sent it to check it is still valid or to send a new one."
-    finally:
-        if message is not None:
-            messages.error(request, message)
-            if request.user.can_view_bookings():
-                return redirect("billing_accounts_other_memberships")
-            else:
-                return redirect("users_incomplete")
+
+    if message is not None:
+        messages.error(request, message)
+        if request.user.can_view_bookings():
+            return redirect("billing_accounts_other_memberships")
+        else:
+            return redirect("users_incomplete")
 
     if invitation.billing_account.owner == request.user:
         message = f"You cannot become a member of a billing account you own."
