@@ -4,12 +4,16 @@ from django.forms import model_to_dict
 import stripe
 
 from django.conf import settings
+from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.mail import EmailMessage
 from django.shortcuts import redirect, render, get_object_or_404
 from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils import timezone
+from django.db import DatabaseError
+from django.core.exceptions import ValidationError, ObjectDoesNotExist
+from carshare.settings import CONTACT_EMAIL
 
 from .forms import BusinessBillingAccountForm, InviteMemberForm, UpdatePurchaseOrderForm
 from .models import (
@@ -244,31 +248,43 @@ def profile_manage_members(request, billing_account):
     if request.method == "POST":
         form = InviteMemberForm(billing_account, request.user, request.POST)
         if form.is_valid():
-            # TODO: If form is submitted, generate the email to the invited member.
-            invite = form.save()
+            email_address = form.cleaned_data["email"]
+            existing_invitation = BillingAccountMemberInvitation.objects.filter(
+                billing_account=billing_account, email=email_address
+            ).first()
+            if existing_invitation:
+                messages.error(
+                    request,
+                    f"An invitation has already been sent to {email_address} for this account.",
+                )
+            else:
+                # TODO: If form is submitted, generate the email to the invited member.
+                invite = form.save()
 
-            email_ctx = {
-                "user": request.user,
-                "billing_account": billing_account,
-                "invite_url": request.build_absolute_uri(
-                    reverse("billing_account_accept_invitation", args=(invite.secret,))
-                ),
-                "signup_url": request.build_absolute_uri(reverse("account_signup")),
-            }
-            email = EmailMessage(
-                "Invitation to join a billing account on GO-EV Car Share",
-                render_to_string(
-                    "billing/emails/billing_account_invite.txt", email_ctx
-                ),
-                None,
-                [invite.email],
-                reply_to=(
-                    None
-                    if settings.DEFAULT_REPLY_TO_EMAIL is None
-                    else [settings.DEFAULT_REPLY_TO_EMAIL]
-                ),
-            )
-            email.send(fail_silently=False)
+                email_ctx = {
+                    "user": request.user,
+                    "billing_account": billing_account,
+                    "invite_url": request.build_absolute_uri(
+                        reverse(
+                            "billing_account_accept_invitation", args=(invite.secret,)
+                        )
+                    ),
+                    "signup_url": request.build_absolute_uri(reverse("account_signup")),
+                }
+                email = EmailMessage(
+                    "Invitation to join a billing account on GO-EV Car Share",
+                    render_to_string(
+                        "billing/emails/billing_account_invite.txt", email_ctx
+                    ),
+                    None,
+                    [invite.email],
+                    reply_to=(
+                        None
+                        if settings.DEFAULT_REPLY_TO_EMAIL is None
+                        else [settings.DEFAULT_REPLY_TO_EMAIL]
+                    ),
+                )
+                email.send(fail_silently=False)
             form = InviteMemberForm(billing_account, request.user)
 
     else:
@@ -323,14 +339,35 @@ def profile_remove_member(request, billing_account, member):
 
 @login_required
 def accept_invitation(request, invitation):
+    message = None
     try:
         invitation = BillingAccountMemberInvitation.objects.get(secret=invitation)
-    except:
-        return redirect("users_incomplete")
+    except BillingAccountMemberInvitation.MultipleObjectsReturned:
+        message = "There was a problem with the invitation, please ask whoever sent it to send a new one."
+        log.error(
+            "Multiple invitations found with the same secret. Deleting all of them."
+        )
+        BillingAccountMemberInvitation.objects.filter(secret=invitation.secret).delete()
+    except DatabaseError:
+        log.exception("Database error when trying to accept invitation")
+        message = f"There was a problem with the database, please try again later. If the problem persists please contact us at <a href='mailto:{CONTACT_EMAIL}'>{CONTACT_EMAIL}</a>."
+    except (ValidationError, ObjectDoesNotExist):
+        message = "Something went wrong with the invitation, please ask whoever sent it to check it is still valid or to send a new one."
+
+    if message is not None:
+        messages.error(request, message)
+        if request.user.can_view_bookings():
+            return redirect("billing_accounts_other_memberships")
+        else:
+            return redirect("users_incomplete")
 
     if invitation.billing_account.owner == request.user:
-        # TODO: display message to user.
-        return redirect("users_incomplete")
+        message = f"You cannot become a member of a billing account you own."
+        messages.error(request, message)
+        if request.user.can_view_bookings():
+            return redirect("billing_accounts_other_memberships")
+        else:
+            return redirect("users_incomplete")
     else:
         member = BillingAccountMember()
 
@@ -343,13 +380,23 @@ def accept_invitation(request, invitation):
         member.save()
         invitation.delete()
 
-    # TODO: Return to some page in the billing area instead.
-    return redirect("users_incomplete")
+        billing_account = invitation.billing_account
+        owner_name = f"{billing_account.owner.first_name.title()} {billing_account.owner.last_name.title()}"
+        message = f"You are now a member of the billing account {billing_account.display_name}, owned by {owner_name}."
+        messages.success(request, message)
+    if request.user.can_view_bookings():
+        return redirect("billing_accounts_other_memberships")
+    else:
+        return redirect("users_incomplete")
 
 
 @login_required
 def profile_other_account_memberships(request):
+    billing_accounts = BillingAccount.objects.filter(
+        billingaccountmember__user=request.user
+    ).select_related("owner")
     context = {
+        "billing_accounts": billing_accounts,
         "menu": "profile",
         "profile_menu": "memberships",
     }
